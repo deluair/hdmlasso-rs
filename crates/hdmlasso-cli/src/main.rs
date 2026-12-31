@@ -1,10 +1,6 @@
 use hdmlasso_core::*;
 use std::{env, fs, io::BufRead};
-fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    if args.len() != 3 {
-        return Err("usage: hdmlasso rlasso|pdslasso|debias -|TREATMENT|LAMBDA,NODE_LAMBDA,DRAWS -|CLUSTERS < data.libsvm\n       hdmlasso gaussian|binomial|poisson|cox:TIMES lasso|ridge|elastic:A|scad:A|mcp:A|group:A:IDS|adaptive:WEIGHTS L1,L2,... < data.libsvm".into());
-    }
+fn libsvm() -> CliResult<(Csc, Vec<f64>)> {
     let mut y = vec![];
     let mut cols: Vec<Vec<(usize, f64)>> = vec![];
     for line in std::io::stdin().lock().lines() {
@@ -33,15 +29,90 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ptr.push(row.len())
     }
     let x = Csc::new(y.len(), ptr, row, val)?;
+    Ok((x, y))
+}
+type CliResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn variance(s: &str) -> CliResult<Variance> {
+    use Variance::*;
+    Ok(match s {
+        "hc0" => Hc0,
+        "hc1" => Hc1,
+        "hc2" => Hc2,
+        "hc3" => Hc3,
+        "cr0" => Cr0,
+        "crv1" => Crv1,
+        "crv2" => Crv2,
+        "crv3" => Crv3,
+        _ if s.starts_with("hac:") => Hac(s[4..].parse()?),
+        _ if s.starts_with("bootstrap:") => Bootstrap {
+            draws: s[10..].parse()?,
+            seed: 42,
+        },
+        _ => return Err("unknown covariance".into()),
+    })
+}
+fn run() -> CliResult<()> {
+    let all: Vec<_> = env::args().skip(1).collect();
+    let (file, args) = if all.first().is_some_and(|s| s == "--table") && all.len() >= 7 {
+        (Some(&all[1..4]), &all[4..])
+    } else {
+        (None, &all[..])
+    };
+    if !(args.len() == 3 || (args.len() == 4 && args[0] == "pdslasso")) {
+        return Err("usage: hdmlasso [--table FILE.csv|FILE.json Y X1,X2,...] FAMILY PENALTY LAMBDAS | rlasso - CLUSTER | pdslasso TREATMENT CLUSTER [COVARIANCE] | debias LAMBDA,NODE_LAMBDA,DRAWS CLUSTER".into());
+    }
+    let inference = matches!(args[0].as_str(), "rlasso" | "pdslasso" | "debias");
+    let mut fields = std::collections::HashMap::new();
+    let (x, y) = if let Some(input) = file {
+        let mut names = vec![input[1].as_str()];
+        names.extend(input[2].split(','));
+        let width = names.len();
+        if args[0] == "pdslasso" {
+            names.push(&args[1]);
+        }
+        if inference && args[2] != "-" {
+            names.push(&args[2]);
+        }
+        if let Some(time) = args[0].strip_prefix("cox:") {
+            names.push(time);
+        }
+        let reader = std::io::BufReader::new(fs::File::open(&input[0])?);
+        let mut table = if input[0].ends_with(".json") {
+            Table::json(reader, &names)?
+        } else {
+            Table::csv(reader, &names)?
+        };
+        eprintln!("used={} dropped={}", table.columns[0].len(), table.dropped);
+        fields.extend(
+            names[width..]
+                .iter()
+                .copied()
+                .zip(table.columns.drain(width..)),
+        );
+        (
+            Csc::columns(&table.columns[1..])?,
+            table.columns.swap_remove(0),
+        )
+    } else {
+        libsvm()?
+    };
     let numbers = |file: &str| -> std::result::Result<Vec<f64>, Box<dyn std::error::Error>> {
         Ok(fs::read_to_string(file)?
             .split_whitespace()
             .map(str::parse)
             .collect::<std::result::Result<_, _>>()?)
     };
-    if matches!(args[0].as_str(), "rlasso" | "pdslasso" | "debias") {
+    if inference {
         let clusters = if args[2] == "-" {
             None
+        } else if let Some(ids) = fields.get(args[2].as_str()) {
+            if ids
+                .iter()
+                .any(|v| v.fract() != 0. || *v < 0. || *v > 9007199254740991.)
+            {
+                return Err("expected nonnegative integer cluster IDs".into());
+            }
+            Some(ids.iter().map(|v| *v as usize).collect())
         } else {
             Some(
                 fs::read_to_string(&args[2])?
@@ -64,8 +135,19 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "pdslasso" => {
-                let d = numbers(&args[1])?;
-                let r = pdslasso(&x, &y, &d, c, Rigorous::default())?;
+                let d = match fields.remove(args[1].as_str()) {
+                    Some(v) => v,
+                    None => numbers(&args[1])?,
+                };
+                let r = if args.len() == 4 {
+                    pdslasso_with(&x, &y, &d, c, Rigorous::default(), variance(&args[3])?)?
+                } else {
+                    pdslasso(&x, &y, &d, c, Rigorous::default())?
+                };
+                eprintln!(
+                    "rank={} max_leverage={} treatment_ss={}",
+                    r.rank, r.max_leverage, r.treatment_ss
+                );
                 println!("estimate,se,selected");
                 println!(
                     "{},{},{}",
@@ -85,7 +167,11 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 };
                 let cfg = Inference {
                     lambda: l.parse()?,
-                    precision: Precision::Nodewise(node.parse()?),
+                    precision: if let Some(mu) = node.strip_prefix("jm:") {
+                        Precision::Jm(mu.parse()?)
+                    } else {
+                        Precision::Nodewise(node.parse()?)
+                    },
                     alpha: 0.05,
                     draws: draws.parse()?,
                     seed: 42,
@@ -118,7 +204,10 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         "binomial" => Family::Binomial,
         "poisson" => Family::Poisson,
         s if s.starts_with("cox:") => {
-            times = numbers(&s[4..])?;
+            times = match fields.remove(&s[4..]) {
+                Some(v) => v,
+                None => numbers(&s[4..])?,
+            };
             Family::Cox(&times)
         }
         _ => return Err("unknown family".into()),
@@ -155,7 +244,19 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<_>>()
             .join(",")
     );
-    for fit in path(&x, &y, f, p, &ls, Options::default())? {
+    for fit in path(
+        &x,
+        &y,
+        f,
+        p,
+        &ls,
+        Options {
+            tolerance: std::env::var("HDMLASSO_TOL")
+                .unwrap_or_else(|_| "1e-8".to_string())
+                .parse()?,
+            ..Options::default()
+        },
+    )? {
         print!("{},{}", fit.lambda, fit.intercept);
         for a in fit.beta {
             print!(",{a}")

@@ -4,3 +4,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/deluair/hdmlasso-rs"
+
+[dependencies]
+csv = "1.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+libm = "0.2"

@@ -1,7 +1,13 @@
 use super::*;
+use nalgebra::{DMatrix, DVector};
 use std::collections::BTreeMap;
 /// Acklam inverse standard normal approximation.
 fn quantile(p: f64) -> f64 {
+    let z = approx_quantile(p);
+    let err = 0.5 * libm::erfc(-z / std::f64::consts::SQRT_2) - p;
+    z - err * (std::f64::consts::TAU).sqrt() * (z * z / 2.).exp()
+}
+fn approx_quantile(p: f64) -> f64 {
     if p < 0.02425 {
         let t = (-2. * p.ln()).sqrt();
         return (((((-0.007784894002430293 * t - 0.3223964580411365) * t - 2.400758277161838)
@@ -72,68 +78,112 @@ impl Units {
         v
     }
 }
+// Neumaier summation for projections and sandwich cross-products.
+fn compensated(terms: impl Iterator<Item = f64>) -> f64 {
+    let (mut sum, mut correction) = (0_f64, 0_f64);
+    for a in terms {
+        let next = sum + a;
+        correction += if sum.abs() >= a.abs() {
+            (sum - next) + a
+        } else {
+            (a - next) + sum
+        };
+        sum = next;
+    }
+    sum + correction
+}
 fn center(v: &mut [f64]) -> f64 {
-    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let origin = v[0];
+    let mean = origin + compensated(v.iter().map(|a| a - origin)) / v.len() as f64;
     for a in v {
         *a -= mean
     }
     mean
 }
 fn inner(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(u, v)| u * v).sum()
+    compensated(a.iter().zip(b).map(|(u, v)| u * v))
 }
 fn column(x: &Csc, j: usize) -> Vec<f64> {
     let mut c = vec![0.; x.n];
     x.add(j, 1., &mut c);
     c
 }
-// Twice-reorthogonalized modified Gram-Schmidt, with explicit rank failures.
-fn ols(x: &Csc, y: &[f64], selected: &[usize]) -> Result<(Vec<f64>, f64, Vec<f64>)> {
-    let k = selected.len();
-    if k + 1 >= x.n {
-        return Err("saturated refit");
-    }
-    let mut q: Vec<Vec<f64>> = Vec::new();
-    let mut r = vec![0.; k * k];
-    let mut means = vec![];
-    let mut res = y.to_vec();
-    let mut intercept = center(&mut res);
-    let mut b = vec![0.; x.p()];
-    for (i, &j) in selected.iter().enumerate() {
-        let mut v = column(x, j);
-        means.push(center(&mut v));
-        let initial = sq(&v).sqrt();
-        for _ in 0..2 {
-            for (h, u) in q.iter().enumerate() {
-                let z = inner(u, &v);
-                r[h * k + i] += z;
-                for (a, t) in v.iter_mut().zip(u) {
-                    *a -= z * t
-                }
+
+// Householder QR of equilibrated centered controls. Only the leading
+// independent pivots participate in triangular solves and leverages.
+struct Projection {
+    q: DMatrix<f64>,
+    r: DMatrix<f64>,
+    order: DVector<usize>,
+    means: Vec<f64>,
+    scales: Vec<f64>,
+}
+impl Projection {
+    fn new(x: &Csc, selected: &[usize]) -> Result<Self> {
+        let k = selected.len();
+        let mut a = DMatrix::zeros(x.n, k);
+        let mut means = vec![0.; k];
+        let mut scales = vec![0.; k];
+        for (i, &j) in selected.iter().enumerate() {
+            let mut col = a.column_mut(i);
+            x.add(j, 1., col.as_mut_slice());
+            means[i] = center(col.as_mut_slice());
+            scales[i] = col.norm();
+            if !scales[i].is_finite() {
+                return Err("nonfinite refit");
+            }
+            if scales[i] > 0. {
+                col /= scales[i];
             }
         }
-        let norm = sq(&v).sqrt();
-        if norm <= 1e-10 * initial || !norm.is_finite() {
-            return Err("rank deficient refit");
+        let qr = a.col_piv_qr();
+        let r = qr.r();
+        let mut order = DVector::from_iterator(k, 0..k);
+        qr.p().permute_rows(&mut order);
+        let rank = (0..k.min(x.n)).take_while(|&i| r[(i, i)] > 1e-10).count();
+        if rank + 1 >= x.n {
+            return Err("saturated refit");
         }
-        r[i * k + i] = norm;
-        for a in &mut v {
-            *a /= norm
-        }
-        b[j] = inner(&v, &res);
-        for (a, t) in res.iter_mut().zip(&v) {
-            *a -= b[j] * t
-        }
-        q.push(v)
+        Ok(Self {
+            q: qr.q().columns(0, rank).into_owned(),
+            r,
+            order,
+            means,
+            scales,
+        })
     }
-    for (i, &j) in selected.iter().enumerate().rev() {
-        for h in i + 1..k {
-            b[j] -= r[i * k + h] * b[selected[h]]
+    fn residual(&self, y: &[f64]) -> Vec<f64> {
+        let mut e = y.to_vec();
+        center(&mut e);
+        for u in self.q.column_iter() {
+            let z = inner(u.as_slice(), &e);
+            for (a, b) in e.iter_mut().zip(u.iter()) {
+                *a -= z * b;
+            }
         }
-        b[j] /= r[i * k + i];
-        intercept -= means[i] * b[j]
+        e
     }
-    Ok((b, intercept, res))
+}
+fn ols(x: &Csc, y: &[f64], selected: &[usize]) -> Result<(Vec<f64>, f64, Vec<f64>)> {
+    let qr = Projection::new(x, selected)?;
+    let mut e = y.to_vec();
+    let mut intercept = center(&mut e);
+    let rank = qr.q.ncols();
+    let mut b = vec![0.; x.p()];
+    let mut z = qr.q.tr_mul(&DVector::from_column_slice(&e));
+    for i in (0..rank).rev() {
+        for j in i + 1..rank {
+            z[i] -= qr.r[(i, j)] * z[j];
+        }
+        z[i] /= qr.r[(i, i)];
+        let idx = qr.order[i];
+        b[selected[idx]] = z[i] / qr.scales[idx];
+        intercept -= qr.means[idx] * b[selected[idx]];
+    }
+    if !intercept.is_finite() || b.iter().any(|v| !v.is_finite()) {
+        return Err("nonfinite refit");
+    }
+    Ok((b, intercept, qr.residual(y)))
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Rigorous {
@@ -178,6 +228,9 @@ pub fn rlasso(x: &Csc, y: &[f64], clusters: Option<&[usize]>, cfg: Rigorous) -> 
     }
     let n = x.n as f64;
     let lambda = -cfg.slack * quantile(cfg.gamma / (2. * x.p() as f64)) / n.sqrt();
+    if !lambda.is_finite() {
+        return Err("invalid rigorous penalty");
+    }
     let mut res = y.to_vec();
     center(&mut res);
     let mut loadings = vec![0.; x.p()];
@@ -215,6 +268,9 @@ pub fn rlasso(x: &Csc, y: &[f64], clusters: Option<&[usize]>, cfg: Rigorous) -> 
                 centered += (sums[id] - means[j] * base[id]).powi(2);
             }
             let next = ((centered + means[j].powi(2) * (base_sq - used).max(0.)) / n).sqrt();
+            if !next.is_finite() {
+                return Err("nonfinite rigorous loading");
+            }
             diff = diff.max((next - *a).abs() / next.max(*a).max(1e-14));
             *a = next;
         }
@@ -257,13 +313,34 @@ pub fn rlasso(x: &Csc, y: &[f64], clusters: Option<&[usize]>, cfg: Rigorous) -> 
     }
     Err("loadings did not stabilize")
 }
+#[derive(Debug, Clone, Copy)]
+pub enum Variance {
+    Hc0,
+    Hc1,
+    Hc2,
+    Hc3,
+    Cr0,
+    Crv1,
+    Crv2,
+    Crv3,
+    /// Bartlett kernel in observation order.
+    Hac(usize),
+    /// Standard deviation of Gaussian multiplier perturbations of unit scores.
+    Bootstrap {
+        draws: usize,
+        seed: u64,
+    },
+}
 #[derive(Debug)]
 pub struct Effect {
     pub estimate: f64,
     pub se: f64,
     pub selected: Vec<usize>,
+    /// Full treatment regression rank, including intercept.
+    pub rank: usize,
+    pub max_leverage: f64,
+    pub treatment_ss: f64,
 }
-/// Post-double-selection with HC0 or CR0 score sandwich.
 pub fn pdslasso(
     x: &Csc,
     y: &[f64],
@@ -271,33 +348,174 @@ pub fn pdslasso(
     clusters: Option<&[usize]>,
     cfg: Rigorous,
 ) -> Result<Effect> {
+    pdslasso_with(
+        x,
+        y,
+        d,
+        clusters,
+        cfg,
+        if clusters.is_some() {
+            Variance::Cr0
+        } else {
+            Variance::Hc0
+        },
+    )
+}
+
+// Apply (I - Q_g Q_g')^-a through the small Q_g' Q_g eigensystem.
+// The correction f(t)=((1-t)^(-a)-1)/t is evaluated without cancellation.
+fn adjusted_meat(u: &Units, q: &DMatrix<f64>, v: &[f64], e: &[f64], cr3: bool) -> Result<f64> {
+    let mut groups = vec![vec![]; u.count];
+    for (i, &g) in u.idx.iter().enumerate() {
+        groups[g].push(i);
+    }
+    let mut meat = 0.;
+    for ids in groups {
+        let block = q.select_rows(&ids);
+        let eig = block
+            .tr_mul(&block)
+            .try_symmetric_eigen(1e-14, 10000)
+            .ok_or("cluster decomposition failed")?;
+        let mut score = ids.iter().map(|&i| v[i] * e[i]).sum::<f64>();
+        let project = |z: &[f64]| {
+            eig.eigenvectors
+                .tr_mul(&block.tr_mul(&DVector::from_iterator(
+                    ids.len(),
+                    ids.iter().map(|&i| z[i]),
+                )))
+        };
+        let a = project(v);
+        let b = project(e);
+        for (j, &t) in eig.eigenvalues.iter().enumerate() {
+            let h = 1. - t;
+            if h <= 1e-10 {
+                return Err("singular cluster leverage");
+            }
+            score += a[j] * b[j] / if cr3 { h } else { h.sqrt() * (1. + h.sqrt()) };
+        }
+        meat += score * score;
+    }
+    Ok(if cr3 {
+        meat * (u.count - 1) as f64 / u.count as f64
+    } else {
+        meat
+    })
+}
+pub fn pdslasso_with(
+    x: &Csc,
+    y: &[f64],
+    d: &[f64],
+    clusters: Option<&[usize]>,
+    cfg: Rigorous,
+    variance: Variance,
+) -> Result<Effect> {
     let mut selected = rlasso(x, y, clusters, cfg)?.selected;
     selected.extend(rlasso(x, d, clusters, cfg)?.selected);
     selected.sort_unstable();
     selected.dedup();
-    if selected.len() + 2 >= x.n {
+    treatment_refit(x, y, d, &selected, clusters, variance)
+}
+/// Frisch-Waugh-Lovell regression for a given support, with fixed-support uncertainty.
+pub fn treatment_refit(
+    x: &Csc,
+    y: &[f64],
+    d: &[f64],
+    selected: &[usize],
+    clusters: Option<&[usize]>,
+    variance: Variance,
+) -> Result<Effect> {
+    use Variance::*;
+    response(x, y)?;
+    response(x, d)?;
+    if selected.iter().any(|&j| j >= x.p()) {
+        return Err("unknown control");
+    }
+    if !matches!(variance, Bootstrap { .. })
+        && clusters.is_some() != matches!(variance, Cr0 | Crv1 | Crv2 | Crv3)
+    {
+        return Err("variance and cluster specification disagree");
+    }
+    let u = Units::new(x.n, clusters)?;
+    let qr = Projection::new(x, selected)?;
+    let rank = qr.q.ncols() + 2;
+    if rank >= x.n {
         return Err("saturated treatment regression");
     }
-    let mut e = ols(x, y, &selected)?.2;
-    let v = ols(x, d, &selected)?.2;
-    let denom = sq(&v);
+    let mut e = qr.residual(y);
+    let v = qr.residual(d);
+    let denom = inner(&v, &v);
     let mut dc = d.to_vec();
     center(&mut dc);
-    if denom <= 1e-20 * sq(&dc) {
+    if !denom.is_finite() || denom <= 1e-20 * sq(&dc) {
         return Err("unidentified treatment");
     }
     let estimate = inner(&v, &e) / denom;
-    for (a, b) in e.iter_mut().zip(&v) {
-        *a -= estimate * b
+    let n = x.n as f64;
+    let mut max_leverage = 0_f64;
+    for (i, (a, b)) in e.iter_mut().zip(&v).enumerate() {
+        *a -= estimate * b;
+        let h = 1. / n + qr.q.row(i).norm_squared() + b * b / denom;
+        max_leverage = max_leverage.max(h);
+        if matches!(variance, Hc2 | Hc3) {
+            if 1. - h <= 1e-10 {
+                return Err("unit leverage");
+            }
+            *a /= if matches!(variance, Hc2) {
+                (1. - h).sqrt()
+            } else {
+                1. - h
+            };
+        }
     }
-    let se = sq(&Units::new(x.n, clusters)?.sums(&v, &e)).sqrt() / denom;
-    if !se.is_finite() {
+    let s = u.sums(&v, &e);
+    let g = u.count as f64;
+    let df = (x.n - rank) as f64;
+    let meat = match variance {
+        Hc0 | Hc2 | Hc3 | Cr0 => sq(&s),
+        Hc1 => sq(&s) * n / df,
+        Crv1 => sq(&s) * g / (g - 1.) * (n - 1.) / df,
+        Crv2 | Crv3 => {
+            let mut q = qr.q.insert_columns(rank - 2, 2, 1. / n.sqrt());
+            for i in 0..x.n {
+                q[(i, rank - 1)] = v[i] / denom.sqrt();
+            }
+            adjusted_meat(&u, &q, &v, &e, matches!(variance, Crv3))?
+        }
+        Hac(lags) => {
+            if lags >= x.n {
+                return Err("HAC lag exceeds sample");
+            }
+            let mut total = sq(&s);
+            for h in 1..=lags {
+                total += 2. * (1. - h as f64 / (lags + 1) as f64) * inner(&s[h..], &s[..x.n - h]);
+            }
+            total
+        }
+        Bootstrap { draws, mut seed } => {
+            if draws < 2 {
+                return Err("need two or more bootstrap draws");
+            }
+            let (mut mean, mut ss) = (0., 0.);
+            for i in 1..=draws {
+                let draw = s.iter().map(|a| a * normal(&mut seed)).sum::<f64>();
+                let diff = draw - mean;
+                mean += diff / i as f64;
+                ss += diff * (draw - mean);
+            }
+            ss / (draws - 1) as f64
+        }
+    };
+    let se = meat.sqrt() / denom;
+    if !estimate.is_finite() || !se.is_finite() {
         return Err("invalid sandwich");
     }
     Ok(Effect {
         estimate,
         se,
-        selected,
+        selected: selected.to_vec(),
+        rank,
+        max_leverage,
+        treatment_ss: denom,
     })
 }
 #[derive(Debug, Clone, Copy)]
@@ -329,7 +547,7 @@ fn direction(x: &Csc, j: usize, method: Precision) -> Result<Direction> {
     let n = x.n as f64;
     let mut z = column(x, j);
     center(&mut z);
-    if sq(&z) == 0. {
+    if sq(&z) == 0. || !sq(&z).is_finite() {
         return Err("constant target");
     }
     let mut b = match method {
@@ -340,7 +558,10 @@ fn direction(x: &Csc, j: usize, method: Precision) -> Result<Direction> {
                 Family::Gaussian,
                 Penalty::Lasso,
                 &[l],
-                Options::default(),
+                Options {
+                    tolerance: 1e-12,
+                    ..Options::default()
+                },
                 Some(j),
             )?
             .remove(0);
@@ -394,9 +615,9 @@ fn direction(x: &Csc, j: usize, method: Precision) -> Result<Direction> {
                 if (0..x.p()).all(|k| {
                     let g = x.dot(k, &v) / n + means[k] * offset - (k == j) as u8 as f64;
                     if a[k] == 0. {
-                        g.abs() <= mu + 1e-8
+                        g.abs() <= mu + 1e-11
                     } else {
-                        (g + mu * a[k].signum()).abs() < 1e-8
+                        (g + mu * a[k].signum()).abs() < 1e-11
                     }
                 }) {
                     done = true;
@@ -442,13 +663,19 @@ pub fn debias(
         return Err("invalid inference options");
     }
     let u = Units::new(x.n, clusters)?;
+    if cfg.draws > isize::MAX as usize / std::mem::size_of::<f64>() {
+        return Err("invalid bootstrap dimensions");
+    }
     let fit = path(
         x,
         y,
         Family::Gaussian,
         Penalty::Lasso,
         &[cfg.lambda],
-        Options::default(),
+        Options {
+            tolerance: 1e-12,
+            ..Options::default()
+        },
     )?
     .remove(0);
     let e: Vec<_> = x
@@ -458,6 +685,9 @@ pub fn debias(
         .map(|(p, a)| a - p)
         .collect();
     let critical = -quantile(cfg.alpha / 2.);
+    if !critical.is_finite() {
+        return Err("invalid critical value");
+    }
     // Share common random numbers when they fit in 64 MiB. Larger jobs replay
     // the same stream per target to keep memory independent of n * draws.
     let mut seed = cfg.seed;
@@ -477,7 +707,7 @@ pub fn debias(
             center(&mut scores);
             let norm = sq(&scores).sqrt();
             let se = norm / x.n as f64;
-            if !se.is_finite() || se <= 0. {
+            if !estimate.is_finite() || !se.is_finite() || se <= 0. {
                 return Err("degenerate scores");
             }
             let mut state = cfg.seed;
@@ -485,7 +715,7 @@ pub fn debias(
                 let draw = if cache.is_empty() {
                     scores.iter().map(|t| t * normal(&mut state)).sum::<f64>()
                 } else {
-                    inner(&scores, &cache[i * u.count..(i + 1) * u.count])
+                    dense_dot(&scores, &cache[i * u.count..(i + 1) * u.count])
                 } / norm;
                 *a = a.max(draw.abs())
             }
@@ -530,4 +760,91 @@ pub fn debias(
         }
     }
     Ok(rows)
+}
+
+/// Orthogonal partialling-out score, with out-of-fold nuisance predictions.
+#[derive(Debug)]
+pub struct PartialEffect {
+    pub estimate: f64,
+    pub se: f64,
+    pub outcome_residuals: Vec<f64>,
+    pub treatment_residuals: Vec<f64>,
+}
+
+/// Use externally assigned folds. An independent unit cannot span test folds.
+/// Standard errors use unadjusted observation or cluster scores.
+pub fn crossfit(
+    x: &Csc,
+    y: &[f64],
+    d: &[f64],
+    folds: &[usize],
+    clusters: Option<&[usize]>,
+    cfg: Rigorous,
+) -> Result<PartialEffect> {
+    response(x, y)?;
+    response(x, d)?;
+    if folds.len() != x.n {
+        return Err("fold dimension");
+    }
+    let units = Units::new(x.n, clusters)?;
+    let mut assignments = vec![None; units.count];
+    let mut tests = BTreeMap::new();
+    for (i, (&fold, &g)) in folds.iter().zip(&units.idx).enumerate() {
+        if assignments[g].replace(fold).is_some_and(|f| f != fold) {
+            return Err("cluster split across folds");
+        }
+        tests.entry(fold).or_insert_with(Vec::new).push(i);
+    }
+    if tests.len() < 2 {
+        return Err("need at least two folds");
+    }
+    let mut u = vec![0.; x.n];
+    let mut v = vec![0.; x.n];
+    for (fold, test) in tests {
+        let train: Vec<_> = (0..x.n).filter(|&i| folds[i] != fold).collect();
+        let mut index = vec![None; x.n];
+        for (k, &i) in train.iter().enumerate() {
+            index[i] = Some(k);
+        }
+        let (mut ptr, mut row, mut values) = (vec![0], vec![], vec![]);
+        for j in 0..x.p() {
+            let (r, a) = x.col(j);
+            for (&i, &val) in r.iter().zip(a) {
+                if let Some(k) = index[i] {
+                    row.push(k);
+                    values.push(val);
+                }
+            }
+            ptr.push(row.len());
+        }
+        let features = Csc::new(train.len(), ptr, row, values)?;
+        let groups = clusters.map(|ids| train.iter().map(|&i| ids[i]).collect::<Vec<_>>());
+        for (target, out) in [(y, &mut u), (d, &mut v)] {
+            let labels: Vec<_> = train.iter().map(|&i| target[i]).collect();
+            let fit = rlasso(&features, &labels, groups.as_deref(), cfg)?;
+            let pred = x.predict(&fit.beta, fit.intercept)?;
+            for &i in &test {
+                out[i] = target[i] - pred[i];
+            }
+        }
+    }
+    let denom = inner(&v, &v);
+    let mut dc = d.to_vec();
+    center(&mut dc);
+    let variation = sq(&dc);
+    if variation == 0. || denom <= 1e-20 * variation {
+        return Err("unidentified treatment");
+    }
+    let estimate = inner(&u, &v) / denom;
+    let e: Vec<_> = u.iter().zip(&v).map(|(a, b)| a - estimate * b).collect();
+    let se = sq(&units.sums(&v, &e)).sqrt() / denom;
+    if !estimate.is_finite() || !se.is_finite() {
+        return Err("invalid partialling-out score");
+    }
+    Ok(PartialEffect {
+        estimate,
+        se,
+        outcome_residuals: u,
+        treatment_residuals: v,
+    })
 }

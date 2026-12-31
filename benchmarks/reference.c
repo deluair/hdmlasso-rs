@@ -1,4 +1,4 @@
-// Binary CSC Gaussian elastic net. Read little-endian u32 arrays on a LE host.
+// Cyclic Gaussian elastic net on the same little-endian CSC as Rust.
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -11,41 +11,66 @@ static double now(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + 1e-9*t.tv_nsec;
 }
-static uint32_t *read_words(FILE *f, size_t n) {
-    uint32_t *a = malloc(sizeof(*a)*n);
-    if (!a || fread(a,sizeof(*a),n,f)!=n) exit(2);
+static void *read_array(FILE *f, size_t n, size_t width) {
+    void *a = calloc(n,width);
+    if (!a || fread(a,width,n,f)!=n) exit(2);
     return a;
 }
 int main(int argc,char **argv) {
     if(argc!=2) return 2;
     FILE *f=fopen(argv[1],"rb");
     if(!f) return 2;
-    uint32_t *dims=read_words(f,2), n=dims[0], p=dims[1];
-    uint32_t *ptr=read_words(f,p+1), *row=read_words(f,ptr[p]), *labels=read_words(f,n);
+    uint32_t *dims=read_array(f,2,4), n=dims[0], p=dims[1];
+    uint32_t *ptr=read_array(f,p+1,4), *row=read_array(f,ptr[p],4);
+    double *restrict x=read_array(f,ptr[p],8), *y=read_array(f,n,8);
     fclose(f);
-    double *y=malloc(n*sizeof(double)), *r=malloc(n*sizeof(double)), *b=malloc(p*sizeof(double));
-    for(size_t i=0;i<n;i++) y[i]=2.0*labels[i]-1;
+    double *restrict r=malloc(n*sizeof(double)), *b=malloc(p*sizeof(double)), *h=malloc(p*sizeof(double));
+    if (!r || !b || !h) return 2;
     for(int run=0;run<10;run++) {
         double start=now();
         memcpy(r,y,n*sizeof(double));
         memset(b,0,p*sizeof(double));
+        for(uint32_t j=0;j<p;j++) {
+            double ss=0;
+            for(uint32_t i=ptr[j];i<ptr[j+1];i++) ss+=x[i]*x[i];
+            h[j]=fmax(ss/n,1e-14);
+        }
         int iter=0;
         double delta;
         do {
             delta=0;
             for(uint32_t j=0;j<p;j++) {
-                double h=fmax((double)(ptr[j+1]-ptr[j])/n,1e-14);
+                uint32_t a=ptr[j], end=ptr[j+1];
+                if(a==end) continue;
+                int contiguous=row[end-1]-row[a]==end-a-1;
                 double dot=0;
-                for(uint32_t i=ptr[j];i<ptr[j+1];i++) dot+=r[row[i]];
-                double z=b[j]*h+dot/n;
-                double next=copysign(fmax(fabs(z)-0.02,0),z)/(h+0.06);
+                if(contiguous) {
+                    const double *z=r+row[a];
+                    double partial[4]={0};
+                    uint32_t i=a;
+                    for(;end-i>=4;i+=4)
+                        for(int k=0;k<4;k++) partial[k]+=x[i+k]*z[i+k-a];
+                    for(int k=0;k<4;k++) dot+=partial[k];
+                    for(;i<end;i++) dot+=x[i]*z[i-a];
+                } else {
+                    for(uint32_t i=a;i<end;i++) dot+=x[i]*r[row[i]];
+                }
+                double z=b[j]*h[j]+dot/n;
+                double next=copysign(fmax(fabs(z)-0.00015,0),z)/(h[j]+0.00045);
                 double d=next-b[j];
-                if(d!=0) for(uint32_t i=ptr[j];i<ptr[j+1];i++) r[row[i]]-=d;
+                if(d!=0) {
+                    if(contiguous) {
+                        double *v=r+row[a];
+                        for(uint32_t i=a;i<end;i++) v[i-a]-=x[i]*d;
+                    } else {
+                        for(uint32_t i=a;i<end;i++) r[row[i]]-=x[i]*d;
+                    }
+                }
                 b[j]=next;
                 delta=fmax(delta,fabs(d));
             }
             if(++iter>20000) return 3;
-        } while(delta>1e-9);
+        } while(delta>1e-12);
         double seconds=now()-start;
         if(run) {
             printf("%.12g %d [",seconds,iter);
@@ -53,5 +78,5 @@ int main(int argc,char **argv) {
             puts("]");
         }
     }
-    free(dims);free(ptr);free(row);free(labels);free(y);free(r);free(b);
+    free(dims);free(ptr);free(row);free(x);free(y);free(r);free(b);free(h);
 }

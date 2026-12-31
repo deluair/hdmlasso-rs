@@ -44,6 +44,8 @@ pub struct Fit {
     pub screened: usize,
     pub reentries: usize,
     pub objective: f64,
+    /// Largest block KKT residual (including intercept score).
+    pub stationarity: f64,
 }
 pub fn adaptive_weights(pilot: &[f64], power: f64, floor: f64) -> Result<Vec<f64>> {
     let v: Vec<_> = pilot
@@ -286,15 +288,30 @@ pub(crate) fn solve(
     let groups: Vec<_> = map.into_values().collect();
     let gaussian = matches!(family, Family::Gaussian);
     let mut beta = vec![0.; m];
-    let mut eta = vec![b0; x.n];
+    let mut eta = vec![b0; if gaussian { 0 } else { x.n }];
     let mut s = vec![0.; x.n];
     let mut w = vec![0.; if gaussian { 0 } else { x.n }];
-    let mut obj = loss(family, y, &eta, &mut s, &mut w);
-    let mut grad: Vec<_> = (0..m).map(|j| x.dot(j, &s) / n).collect();
+    let mut obj = if gaussian {
+        for (a, &t) in s.iter_mut().zip(y) {
+            *a = t - b0;
+        }
+        0. // Exact Gaussian loss is only needed at convergence.
+    } else {
+        loss(family, y, &eta, &mut s, &mut w)
+    };
+    let mut grad = vec![0.; m];
+    if opt.screening {
+        for (j, a) in grad.iter_mut().enumerate() {
+            *a = x.dot(j, &s) / n;
+        }
+    }
     let mut h: Vec<_> = (0..m).map(|j| x.norm(j, &w) / n).collect();
+    if !obj.is_finite() || grad.iter().chain(&h).any(|a| !a.is_finite()) {
+        return Err("nonfinite initial score or curvature");
+    }
     let mut trial = beta.clone();
     let mut tmp = eta.clone();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ls.len());
     let mut last = ls[0];
     for &l in ls {
         let slope = match p {
@@ -330,6 +347,7 @@ pub(crate) fn solve(
         };
         let mut total = obj + cost(&beta);
         let mut iter = 0;
+        let mut stationarity;
         loop {
             iter += 1;
             if iter > opt.max_iter {
@@ -366,7 +384,11 @@ pub(crate) fn solve(
                 let bound = bound.max(1e-14);
                 let mut norm = 0.;
                 for &j in g {
-                    trial[j] = p.prox(j, beta[j] * bound + x.dot(j, &s) / n, bound, l);
+                    let z = beta[j] * bound + x.dot(j, &s) / n;
+                    if !z.is_finite() {
+                        return Err("nonfinite coordinate score");
+                    }
+                    trial[j] = p.prox(j, z, bound, l);
                     norm += trial[j] * trial[j]
                 }
                 let factor = if norm > 0. {
@@ -433,9 +455,45 @@ pub(crate) fn solve(
                 for (j, a) in grad.iter_mut().enumerate() {
                     *a = x.dot(j, &s) / n
                 }
+                if grad.iter().any(|a| !a.is_finite()) {
+                    return Err("nonfinite gradient");
+                }
+                stationarity = if intercept {
+                    s.iter().sum::<f64>().abs() / n
+                } else {
+                    0.
+                };
                 let mut ok = true;
                 for (id, (g, on)) in groups.iter().zip(&mut active).enumerate() {
-                    if !*on && eligible(p, g, &grad, l) {
+                    if *on {
+                        // Recheck all coordinates at the same final iterate. Use the
+                        // penalty derivative for nonconvex stationarity, not a global prox.
+                        let group_norm = g.iter().map(|&j| beta[j].powi(2)).sum::<f64>().sqrt();
+                        let mut excess = 0.;
+                        for &j in g {
+                            let t = beta[j].abs();
+                            let slope = match p {
+                                Penalty::Scad(a) if t > l => ((a * l - t) / (a - 1.)).max(0.),
+                                Penalty::Mcp(a) => (l - t / a).max(0.),
+                                _ => l * (p.l1(j) + p.l2() * t),
+                            };
+                            let error = if t == 0. {
+                                (grad[j].abs() - slope).max(0.)
+                            } else {
+                                (grad[j]
+                                    - beta[j].signum() * slope
+                                    - l * group_cost(p, g) * (beta[j] / group_norm))
+                                    .abs()
+                            };
+                            excess += error * error;
+                        }
+                        let threshold = if group_norm == 0. {
+                            l * group_cost(p, g)
+                        } else {
+                            0.
+                        };
+                        stationarity = stationarity.max(excess.sqrt() - threshold);
+                    } else if eligible(p, g, &grad, l) {
                         *on = true;
                         working.push(id);
                         reentries += 1;
@@ -455,6 +513,7 @@ pub(crate) fn solve(
             screened,
             reentries,
             objective: total,
+            stationarity,
         });
         last = l;
     }

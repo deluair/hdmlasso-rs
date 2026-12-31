@@ -78,8 +78,18 @@ impl Csc {
                 }
             }
             sums.iter().sum::<f64>() + tail.iter().map(|&i| y[i]).sum::<f64>()
+        } else if let Some(start) = span(r) {
+            dense_dot(v, &y[start..start + r.len()])
         } else {
-            r.iter().zip(v).map(|(&i, &a)| a * y[i]).sum()
+            let mut sums = [0.; 4];
+            let (rows, rt) = r.as_chunks::<4>();
+            let (vals, vt) = v.as_chunks::<4>();
+            for (row, val) in rows.iter().zip(vals) {
+                for k in 0..4 {
+                    sums[k] += val[k] * y[row[k]];
+                }
+            }
+            sums.iter().sum::<f64>() + rt.iter().zip(vt).map(|(&i, &a)| a * y[i]).sum::<f64>()
         }
     }
     #[inline]
@@ -88,6 +98,10 @@ impl Csc {
         if self.binary {
             for &i in r {
                 y[i] += d
+            }
+        } else if let Some(start) = span(r) {
+            for (t, &a) in y[start..start + r.len()].iter_mut().zip(v) {
+                *t += a * d;
             }
         } else {
             for (&i, &a) in r.iter().zip(v) {
@@ -120,8 +134,25 @@ impl Csc {
         Ok(out)
     }
 }
+// Canonical sorted indices make a contiguous column block detectable in O(1).
+fn span(rows: &[usize]) -> Option<usize> {
+    let &first = rows.first()?;
+    (rows[rows.len() - 1] - first == rows.len() - 1).then_some(first)
+}
+#[inline]
+fn dense_dot(x: &[f64], y: &[f64]) -> f64 {
+    let (a, tail) = x.as_chunks::<8>();
+    let (b, rest) = y.as_chunks::<8>();
+    let mut sums = [0.; 8];
+    for (u, v) in a.iter().zip(b) {
+        for i in 0..8 {
+            sums[i] += u[i] * v[i];
+        }
+    }
+    sums.iter().sum::<f64>() + tail.iter().zip(rest).map(|(u, v)| u * v).sum::<f64>()
+}
 fn sq(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum()
+    dense_dot(v, v)
 }
 fn soft(x: f64, t: f64) -> f64 {
     x.signum() * (x.abs() - t).max(0.)
@@ -133,3 +164,9 @@ fn response(x: &Csc, y: &[f64]) -> Result<()> {
         Ok(())
     }
 }
+
+mod table;
+pub use table::Table;
+
+mod blocks;
+pub use blocks::block_elastic_net;

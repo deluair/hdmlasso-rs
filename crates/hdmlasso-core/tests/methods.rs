@@ -264,3 +264,26 @@ fn nonconvex_family_paths() {
         }
     }
 }
+
+#[test]
+fn crossfit_respects_cluster_boundaries() {
+    let x = design(2, 256);
+    let d = walsh(3, 256);
+    let y: Vec<_> = d
+        .iter()
+        .zip(walsh(4, 256))
+        .map(|(v, e)| 2. * v + e)
+        .collect();
+    let folds: Vec<_> = (0..256).map(|i| i / 128).collect();
+    let clusters: Vec<_> = (0..256).map(|i| i / 2).collect();
+    let cfg = Rigorous::default();
+    let fit = crossfit(&x, &y, &d, &folds, Some(&clusters), cfg).unwrap();
+    close(fit.estimate, 2.);
+    let mut changed = y.clone();
+    changed[0] += 1.;
+    let other = crossfit(&x, &changed, &d, &folds, Some(&clusters), cfg).unwrap();
+    close(other.outcome_residuals[0] - fit.outcome_residuals[0], 1.);
+    let bad: Vec<_> = (0..256).map(|i| i % 2).collect();
+    assert!(crossfit(&x, &y, &d, &bad, Some(&clusters), cfg).is_err());
+    assert!(crossfit(&x, &y, &d, &[0; 256], None, cfg).is_err());
+}
