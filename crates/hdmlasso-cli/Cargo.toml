@@ -1,0 +1,18 @@
+[package]
+name = "hdmlasso-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/hdmlasso-rs"
+default-run = "hdmlasso"
+
+[dependencies]
+hdmlasso-core = { path = "../hdmlasso-core" }
+
+[[bin]]
+name = "hdmlasso"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
